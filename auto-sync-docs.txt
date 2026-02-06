@@ -1,1 +1,134 @@
 docs yay
+
+# To see exactly which files were synced and if anything wassynced at all.
+-> git -C ~/Desktop/notes log --oneline -n 5 
+
+# Authentication (`gh` CLI):
+
+We used the GitHub CLI because standard passwords don't work for Git anymore; GitHub requires a Personal Access Token (PAT).
+
+`sudo dnf install gh && gh auth login`
+-> This handles the "handshake" between your Fedora user account and GitHub. It securely stores your token so you don't have to hardcode it into scripts.
+
+On other distros You’d use `apt install gh` (Ubuntu) or `pacman -S github-cli (Arch)`.
+
+# Logic Engine (git-sync script)
+
+-> We created a custom Bash script at ~/.local/bin/git-sync. This is the "brain" of the operation.
+
+**Code below**
+```
+#!/bin/bash
+# STRICT Rnote Sync Script
+
+# 1. Stop immediately if any command fails
+set -e
+
+# 2. Forcefully go to your notes folder
+# (Adjust this path if your folder is named differently)
+cd "$HOME/Desktop/notes"
+
+# 3. The Sync Logic
+echo "Syncing Rnote in $(pwd)..."
+git add .
+
+# Only commit if there are changes
+if ! git diff-index --quiet HEAD --; then
+    git commit -m "Auto-sync Rnote: $(date)"
+    echo "Changes committed."
+else
+    echo "No changes to commit."
+fi
+
+git pull --rebase origin main
+git push origin main
+
+echo "Done."
+```
+
+**Code above**
+# Script Explanation:
+
+-> #!/bin/bash: The "Shebang." It tells Linux to use the Bash interpreter to run this file.
+
+-> set -e: The "Error Exit" flag. If the internet is down and `git pull` fails, the script stops immediately instead of trying to push and causing a mess.
+
+-> git diff-index --quiet HEAD: A logic check. It asks: "Is the current folder different from the last saved version?"
+
+    If yes, it commits.
+    If no, it skips the commit (prevents empty logs). 
+
+(More info here [https://stackoverflow.com/questions/28296130/what-does-this-git-diff-index-quiet-head-mean])
+
+-> --rebase: This is critical for syncing. If you edit on two computers, rebase takes your local changes, sets them aside, pulls the remote changes, and then reapplies yours on top. This keeps the history a straight line.
+
+# Background Automation (Systemd):
+Instead of a "Cron Job" (which is old school), we used Systemd User Units.
+
+-> Location: "~/.config/systemd/user/"
+-> The .service file: Defines what happens. It sets the `WorkingDirectory` so Git knows where the notes are.
+-> The .timer file: Defines when.
+
+    `OnCalendar=*:0/10`: Runs every 10 minutes.
+    `Persistent=true`: If your laptop was closed when a sync was supposed to happen, it runs immediately upon waking up.
+    
+**Service file code below**: 
+```
+[Unit]
+Description=Automated Rnote Git Sync
+
+[Service]
+Type=oneshot
+ExecStart=/home/muaaz/.local/bin/git-sync
+WorkingDirectory=/home/muaaz/Desktop/notes
+
+[Install]
+WantedBy=default.target
+```
+**Service file code above**
+
+**Timer file code below**
+```
+[Unit]
+Description=Run Rnote sync every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+**Timer file code above**
+
+
+->     Management:
+        systemctl --user daemon-reload: Re-scans the folder for new files.
+        systemctl --user enable --now rnote-sync.timer: Turns it on and ensures it starts at every boot.
+
+These commands aren't typed in any script. They are run once when the service and timer files are created. 
+Note that you only have to run systemctl --user enable command for rnote-sync.timer and not for the service. The reason being that the timer will automatically trigger the service. Conversely, triggering the service will just make it run once on boot thereby not enabling the timer script
+
+# The Application Wrapper:
+We created rnote-wrapper.sh to bridge the gap between a GUI app and a CLI tool.
+
+-> The "Wait" Logic: When you run a command in a script, the script "hangs" on that line until the program finishes.
+[Code Snippet:] 
+```
+flatpak run com.github.flxzt.rnote  # Script stops here while you draw
+~/.local/bin/git-sync               # Script continues here when you close
+```
+
+-> `notify-send`: Uses the libnotify library to send signals to the GNOME desktop notification server.
+
+-> The .desktop file override: By placing a modified .desktop file in ~/.local/share/applications/, we "hijack" the start menu icon. Linux looks in the ~/.local folder for icons before it looks in the system folder /usr/share.
+
+A bit more detail...
+
+-> The Copy: We used cp to pull the file from the system folder:
+cp /var/lib/flatpak/exports/share/applications/com.github.flxzt.rnote.desktop ~/.local/share/applications/
+(this is the flatpak version of rnote)
+
+-> The Edit: We used nano to open that private copy and changed the Exec= line to point to your rnote-wrapper.sh script instead of the default Flatpak command.
+
+-> The Priority: Because GNOME (the desktop environment) follows the XDG Desktop Entry Specification, it checks ~/.local/share/applications/ first. When it found your version of the Rnote icon, it used it and ignored the original one in the system files.
